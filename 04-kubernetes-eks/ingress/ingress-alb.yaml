@@ -1,0 +1,109 @@
+---
+# Ingress Controller with AWS ALB
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: banking-ingress
+  namespace: banking-prod
+  labels:
+    app: banking-platform
+  annotations:
+    kubernetes.io/ingress.class: alb
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}, {"HTTPS": 443}]'
+    alb.ingress.kubernetes.io/ssl-redirect: '443'
+    alb.ingress.kubernetes.io/certificate-arn: "arn:aws:acm:us-east-1:123456789012:certificate/12345678-1234-1234-1234-123456789012"
+    alb.ingress.kubernetes.io/waf-acl-arn: "arn:aws:wafv2:us-east-1:123456789012:global/webacl/banking-waf/12345678"
+    alb.ingress.kubernetes.io/shield-advanced-protection: "true"
+    alb.ingress.kubernetes.io/load-balancer-name: "banking-prod-alb"
+    alb.ingress.kubernetes.io/load-balancer-attributes: |
+      deletion_protection.enabled=true,
+      idle_timeout.connection.termination.on_deregistration.timeout=30,
+      access_logs.s3.enabled=true,
+      access_logs.s3.bucket=banking-prod-logs-123456789012,
+      access_logs.s3.prefix=alb-logs
+    alb.ingress.kubernetes.io/tags: |
+      Environment=production,
+      Project=banking-platform,
+      ManagedBy=Terraform
+    # Rate limiting
+    alb.ingress.kubernetes.io/actions.rate-limit: |
+      {"Type":"rate-limit","RateLimitConfig":{"Limit":10000,"Window":3600}}
+spec:
+  rules:
+    - host: banking.example.com
+      http:
+        paths:
+          - path: /api/transactions
+            pathType: Prefix
+            backend:
+              service:
+                name: transaction-service
+                port:
+                  number: 80
+          - path: /api/payments
+            pathType: Prefix
+            backend:
+              service:
+                name: payment-service
+                port:
+                  number: 80
+          - path: /api/auth
+            pathType: Prefix
+            backend:
+              service:
+                name: auth-service
+                port:
+                  number: 80
+          - path: /health
+            pathType: Exact
+            backend:
+              service:
+                name: health-check
+                port:
+                  number: 8080
+
+    - host: api.banking.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: transaction-service
+                port:
+                  number: 80
+
+    - host: admin.banking.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: admin-service
+                port:
+                  number: 80
+
+---
+# NetworkPolicy for Ingress
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-traffic
+  namespace: banking-prod
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: kube-ingress
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443

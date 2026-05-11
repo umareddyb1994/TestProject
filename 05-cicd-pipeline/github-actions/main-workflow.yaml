@@ -1,0 +1,363 @@
+name: Build, Scan, and Deploy
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+      - 'release/**'
+  pull_request:
+    branches:
+      - main
+      - develop
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: transaction-service
+  REGISTRY: 123456789012.dkr.ecr.us-east-1.amazonaws.com
+
+jobs:
+  # ============================================================================
+  # CHECKOUT & BUILD
+  # ============================================================================
+  build:
+    name: Build Application
+    runs-on: ubuntu-latest
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+      image-digest: ${{ steps.build-push.outputs.digest }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build application
+        run: npm run build
+
+      - name: Run unit tests
+        run: npm run test:unit
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v3
+        with:
+          files: ./coverage/coverage-final.json
+          flags: unittests
+          fail_ci_if_error: true
+
+  # ============================================================================
+  # CODE QUALITY & SECURITY
+  # ============================================================================
+  quality:
+    name: Code Quality & Security
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: SonarQube Scan
+        uses: SonarSource/sonarcloud-github-action@master
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Run Prettier check
+        run: npm run format:check
+
+      - name: Security audit
+        run: npm audit --production --audit-level=moderate
+
+      - name: Dependency check
+        uses: dependency-check/Dependency-Check_Action@main
+        with:
+          project: 'transaction-service'
+          path: '.'
+          format: 'JSON'
+          args: >
+            --enableExperimental
+            --enableRetired
+
+      - name: Upload dependency check results
+        uses: actions/upload-artifact@v3
+        with:
+          name: dependency-check-report
+          path: reports/
+
+  # ============================================================================
+  # DOCKER BUILD & SCAN
+  # ============================================================================
+  docker:
+    name: Docker Build & Scan
+    runs-on: ubuntu-latest
+    needs: quality
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-actions-session
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v4
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.ECR_REPOSITORY }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build Docker image
+        id: build-push
+        uses: docker/build-push-action@v4
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+            VCS_REF=${{ github.sha }}
+
+      - name: Run Trivy vulnerability scan
+        uses: aquasec/trivy-action@master
+        with:
+          image-ref: ${{ steps.meta.outputs.tags }}
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Upload Trivy results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v2
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+      - name: Run ECR image scan
+        run: |
+          aws ecr start-image-scan \
+            --repository-name ${{ env.ECR_REPOSITORY }} \
+            --image-id imageTag=${{ steps.meta.outputs.version }}
+
+      - name: Check ECR scan findings
+        run: |
+          aws ecr describe-image-scan-findings \
+            --repository-name ${{ env.ECR_REPOSITORY }} \
+            --image-id imageTag=${{ steps.meta.outputs.version }}
+
+  # ============================================================================
+  # DEPLOY TO STAGING
+  # ============================================================================
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: docker
+    if: github.ref == 'refs/heads/develop'
+    environment:
+      name: staging
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig \
+            --name banking-platform-staging-eks \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Update Kubernetes manifests
+        run: |
+          sed -i "s|IMAGE_TAG|${{ needs.docker.outputs.image-tag }}|g" \
+            04-kubernetes-eks/deployments/transaction-service.yaml
+
+      - name: Deploy to EKS
+        run: |
+          kubectl apply -f 04-kubernetes-eks/namespaces/
+          kubectl apply -f 04-kubernetes-eks/deployments/
+          kubectl apply -f 04-kubernetes-eks/services/
+          kubectl apply -f 04-kubernetes-eks/ingress/
+          kubectl rollout status deployment/transaction-service \
+            -n banking-staging --timeout=5m
+
+      - name: Run smoke tests
+        run: |
+          kubectl run smoke-test \
+            --image=${{ env.REGISTRY }}/smoke-tests:latest \
+            --restart=Never \
+            -n banking-staging \
+            -- npm run test:smoke
+
+      - name: Cleanup
+        if: always()
+        run: |
+          kubectl delete pod smoke-test -n banking-staging --ignore-not-found
+
+  # ============================================================================
+  # TERRAFORM VALIDATION
+  # ============================================================================
+  terraform:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+    needs: quality
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: 1.5.0
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform fmt check
+        run: terraform fmt -check -recursive 02-terraform-iac/
+
+      - name: Terraform init
+        run: |
+          cd 02-terraform-iac/prod
+          terraform init -backend=false
+
+      - name: Terraform validate
+        run: |
+          cd 02-terraform-iac/prod
+          terraform validate
+
+      - name: Terraform plan
+        run: |
+          cd 02-terraform-iac/prod
+          terraform plan -out=tfplan -var-file=terraform.tfvars
+
+      - name: Save Terraform plan
+        uses: actions/upload-artifact@v3
+        with:
+          name: terraform-plan
+          path: 02-terraform-iac/prod/tfplan
+
+  # ============================================================================
+  # DEPLOY TO PRODUCTION (Manual Approval)
+  # ============================================================================
+  deploy-prod:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [docker, terraform]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment:
+      name: production
+      url: https://banking.example.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PROD_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-actions-prod
+
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig \
+            --name banking-platform-prod-eks \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Blue-Green Deployment
+        run: |
+          # Get current deployment info
+          CURRENT_IMAGE=$(kubectl get deployment transaction-service \
+            -n banking-prod -o jsonpath='{.spec.template.spec.containers[0].image}')
+          
+          # Create green deployment
+          kubectl set image deployment/transaction-service \
+            transaction-service=${{ needs.docker.outputs.image-tag }} \
+            -n banking-prod \
+            --record
+
+      - name: Wait for rollout
+        run: |
+          kubectl rollout status deployment/transaction-service \
+            -n banking-prod --timeout=10m
+
+      - name: Run health checks
+        run: |
+          kubectl exec -it $(kubectl get pod -n banking-prod \
+            -l app=transaction-service -o jsonpath='{.items[0].metadata.name}') \
+            -n banking-prod -- curl http://localhost:3000/health
+
+      - name: Smoke tests
+        run: |
+          kubectl run smoke-test-prod \
+            --image=${{ env.REGISTRY }}/smoke-tests:latest \
+            --restart=Never \
+            -n banking-prod \
+            -- npm run test:smoke:prod
+
+      - name: Notify Slack
+        if: always()
+        uses: slackapi/slack-github-action@v1
+        with:
+          webhook-url: ${{ secrets.SLACK_WEBHOOK }}
+          payload: |
+            {
+              "text": "Production Deployment: ${{ job.status }}",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Production Deployment*\nStatus: ${{ job.status }}\nCommit: ${{ github.sha }}\nAuthor: ${{ github.actor }}"
+                  }
+                }
+              ]
+            }

@@ -1,0 +1,67 @@
+---
+# Service for Transaction Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: transaction-service
+  namespace: banking-prod
+  labels:
+    app: transaction-service
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: "nlb"
+spec:
+  type: ClusterIP
+  selector:
+    app: transaction-service
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+      protocol: TCP
+  sessionAffinity: ClientIP
+  sessionAffinityConfig:
+    clientIP:
+      timeoutSeconds: 3600
+
+---
+# Service for Payment Processing (LoadBalancer)
+apiVersion: v1
+kind: Service
+metadata:
+  name: payment-service
+  namespace: banking-prod
+  labels:
+    app: payment-service
+spec:
+  type: LoadBalancer
+  selector:
+    app: payment-service
+  ports:
+    - name: http
+      port: 80
+      targetPort: 3001
+      protocol: TCP
+  sessionAffinity: ClientIP
+
+---
+# Service for Authentication Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-service
+  namespace: banking-prod
+  labels:
+    app: auth-service
+spec:
+  type: ClusterIP
+  selector:
+    app: auth-service
+  ports:
+    - name: http
+      port: 80
+      targetPort: 3000
+      protocol: TCP

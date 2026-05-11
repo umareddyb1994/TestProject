@@ -1,0 +1,57 @@
+---
+# Kubernetes Namespace for Production Application
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: banking-prod
+  labels:
+    name: banking-prod
+    environment: production
+    team: engineering
+  annotations:
+    description: "Production namespace for banking platform"
+
+---
+# Resource Quota for namespace
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: banking-prod-quota
+  namespace: banking-prod
+spec:
+  hard:
+    requests.cpu: "50"
+    requests.memory: "100Gi"
+    limits.cpu: "100"
+    limits.memory: "200Gi"
+    pods: "500"
+    services: "50"
+    secrets: "100"
+    configmaps: "100"
+
+---
+# Network Policy - Default Deny All Ingress
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: banking-prod
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+
+---
+# Network Policy - Allow from same namespace
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-same-namespace
+  namespace: banking-prod
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
